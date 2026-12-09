@@ -13,6 +13,8 @@ docker compose ps   # all services must show status "running"
 Then verify each infrastructure service is actually ready to accept connections — not just running:
 
 - **PostgreSQL:** `docker compose exec db pg_isready -U streamtube` — expect `accepting connections`
+- **Redis:** `docker compose exec redis redis-cli ping` — expect `PONG`
+- **MinIO:** `curl -f http://localhost:9000/minio/health/live`
 
 Only start the NestJS dev server (`npm run start:dev`) when the user **explicitly** asks to run the application — never as part of "start the environment".
 
@@ -34,6 +36,9 @@ docker compose exec nestjs-api npm run start:dev
 Services:
 - `nestjs-api` — NestJS API, port `3000`
 - `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `minio` — S3-compatible storage (image `bitnamilegacy/minio`), S3 API on `9000`, console on `9001`, bucket `streamtube` (auto-created)
+- `redis` — Redis 7 (BullMQ backend), port `6379`
+- `video-worker` — same image as the API, runs `npm run start:worker` (no HTTP port); consumes the `video-processing` queue with FFmpeg
 
 All verification and teardown commands run on the **host machine**:
 
@@ -159,3 +164,41 @@ NestJS with standard module structure. Source lives in `src/`, compiled output i
 ## REST Conventions
 
 This is a RESTful API. All endpoints must follow standard REST conventions — correct HTTP methods, proper status codes, plural resource nouns, and consistent URL structure. Details are enforced via rules on controller files.
+
+## Videos Module (Phase 03)
+
+Upload of up to 10 GB **without the file passing through the API**, asynchronous processing and public streaming. Decisions: `docs/decisions/technical-decisions-phase-03-videos.md`; plan: `docs/phases/phase-03-videos/`.
+
+### Upload flow (S3 multipart + presigned URLs)
+
+1. `POST /videos/uploads` — validates size (≤ 10 GiB → else 413 `VIDEO_TOO_LARGE`), pre-registers the video as `draft` with a unique 11-char `public_id`, opens the multipart upload, returns `part_size_bytes` / `part_count`.
+2. `POST /videos/:id/uploads/parts` — returns presigned `PUT` URLs; the client uploads each part **directly to MinIO** and keeps each `ETag`.
+3. `POST /videos/:id/uploads/complete` (202) — assembles the object, atomically moves `draft → processing`, enqueues the job.
+4. `DELETE /videos/:id/uploads` aborts a draft; `POST /videos/:id/reprocess` re-enqueues a `failed` video; `GET /videos/:id` is owner-only status polling.
+5. Public (no JWT, `@SkipThrottle()`): `GET /videos/:publicId/stream | download | thumbnail` — only `ready` videos, HTTP `Range` → `206` (single range), `416` when unsatisfiable.
+
+Status lifecycle: `draft → processing → ready | failed`; `failed → processing` (reprocess); `draft → failed` (oversize at completion). All transitions go through `VideosService.transition` (conditional `UPDATE ... WHERE status = :from`).
+
+### Code map
+
+- `src/videos/` — entity, DTOs, `VideosService`, `VideosController`, `range.util.ts`, `public-id.util.ts`, queue constants (`video-processing.queue.ts`)
+- `src/storage/` — `StorageService`, the only place that imports the AWS SDK (two S3 clients: internal `S3_ENDPOINT`, signing `S3_PUBLIC_ENDPOINT`)
+- `src/queue/` — BullMQ connection (`QueueModule`)
+- `src/video-processing/` — `MediaProbeService` (ffprobe/ffmpeg), `VideoProcessingService` (idempotent), `VideoProcessor` (BullMQ consumer)
+- `src/worker/` — `WorkerModule` + `main.ts` (Nest application context, no HTTP); `src/database/database.module.ts` shared by API and worker
+- Config namespaces: `storage`, `queue`, `video` (`src/config/*.config.ts`); env vars in `.env.example`: `S3_*`, `REDIS_*`, `VIDEO_*`
+- Job: `process-video`, id `process-video-<videoId>`, 3 attempts, exponential backoff; the video becomes `failed` only after the last attempt
+
+### Commands and notes
+
+```bash
+docker compose up -d                                      # includes minio, redis and video-worker
+docker compose logs -f video-worker                       # worker output
+docker compose exec nestjs-api npm run start:worker       # run a worker manually (the Compose service already does)
+```
+
+- The Swagger UI is served at `/api/docs` when `SWAGGER_ENABLED=true`.
+- `@nestjs/bullmq` is pinned to `^11` (the 12.x line is ESM-only and breaks Jest/CommonJS); `ioredis` is a required peer.
+- e2e `test/videos.e2e-spec.ts` needs the `video-worker` container running (real worker, no mocks).
+- Integration tests must **not** register `VideoProcessor` (the worker container would compete for the jobs).
+- Any spec that builds a `DataSource` with an entity list must include `Video` (see `ALL_ENTITIES`).
